@@ -360,8 +360,11 @@ public class VpnDnsService extends VpnService {
         us += dstIp & 0xffff;
         us += 17;
         us += udpLen;
-        for (int i = u; i < u + udpLen; i += 2) {
-            us += u16(p, i);
+        int udpEnd = u + udpLen;
+        for (int i = u; i < udpEnd; i += 2) {
+            int hi = p[i] & 0xff;
+            int lo = (i + 1 < udpEnd) ? (p[i + 1] & 0xff) : 0;
+            us += (hi << 8) | lo;
         }
         while ((us >> 16) != 0) us = (us & 0xffff) + (us >> 16);
         int csum = (~us) & 0xffff;
