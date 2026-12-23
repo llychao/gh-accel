@@ -92,6 +92,7 @@ final class IpPool {
         volatile List<String> ips = Collections.emptyList();
         volatile List<String> raw = Collections.emptyList();
         volatile long updatedAt = 0;
+        volatile long gen = 0;
     }
 
     private static final class ProbeResult {
@@ -108,6 +109,7 @@ final class IpPool {
     private final Map<String, List<String>> seeds = new HashMap<>();
     private final ConcurrentHashMap<String, State> states = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Boolean> resolving = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Boolean> probing = new ConcurrentHashMap<>();
     private final AtomicBoolean refreshing = new AtomicBoolean(false);
     private final AtomicBoolean subRefreshing = new AtomicBoolean(false);
     private volatile long subUpdatedAt = 0;
@@ -115,6 +117,7 @@ final class IpPool {
     private volatile String lastConfigKey = null;
     private final ExecutorService bg = Executors.newFixedThreadPool(4, DAEMON);
     private final ExecutorService resolvePool = Executors.newFixedThreadPool(12, DAEMON);
+    private final ExecutorService refinePool = Executors.newFixedThreadPool(16, DAEMON);
     private final ExecutorService subFetchPool = Executors.newFixedThreadPool(4, DAEMON);
     private final ExecutorService probePool = Executors.newFixedThreadPool(64, DAEMON);
 
@@ -343,6 +346,10 @@ final class IpPool {
     }
 
     List<String> resolveNow(String host, boolean force) {
+        return resolveNow(host, force, false);
+    }
+
+    private List<String> resolveNow(String host, boolean force, boolean waitProbe) {
         long startedAt = System.currentTimeMillis();
         State st = states.get(host);
         if (st == null) {
@@ -366,18 +373,54 @@ final class IpPool {
             addAll(cands, subscribed, host);
             addAll(cands, seeds, host);
             List<String> raw = new ArrayList<>(cands);
-            List<String> best = probeAll(raw, host);
-            if (best.isEmpty()) best = raw;
             st.raw = raw;
-            st.ips = Collections.unmodifiableList(best);
-            st.updatedAt = System.currentTimeMillis();
-            if (!raw.isEmpty()) {
+            final long gen = ++st.gen;
+            if (raw.isEmpty()) {
+                st.ips = Collections.emptyList();
+                st.updatedAt = System.currentTimeMillis();
+                return st.ips;
+            }
+            if (waitProbe) {
+                List<String> best = probeAll(raw, host);
+                if (best.isEmpty()) best = raw;
+                st.ips = Collections.unmodifiableList(best);
+                st.updatedAt = System.currentTimeMillis();
                 LogBus.log("优选 " + host + " → " + best.size() + "/" + raw.size() + " 个 IP 可用"
                         + (best.isEmpty() ? "（TLS 探测均失败，仍返回候选）" : "（首选 " + best.get(0) + "）")
                         + " 耗时 " + (System.currentTimeMillis() - startedAt) + "ms");
+                return st.ips;
             }
+            // 快速路径：先返回候选 IP，不阻塞浏览器 DNS；测速在后台完成后再替换优选列表
+            st.ips = Collections.unmodifiableList(raw);
+            st.updatedAt = System.currentTimeMillis();
+            LogBus.log("解析 " + host + " → " + raw.size() + " 个候选（后台测速，耗时 "
+                    + (System.currentTimeMillis() - startedAt) + "ms）");
+            probeAsync(host, raw, gen);
             return st.ips;
         }
+    }
+
+    private void probeAsync(final String host, final List<String> raw, final long gen) {
+        if (raw.isEmpty() || probing.putIfAbsent(host, Boolean.TRUE) != null) return;
+        refinePool.execute(() -> {
+            try {
+                List<String> best = probeAll(raw, host);
+                if (best.isEmpty()) best = raw;
+                State st = states.get(host);
+                if (st == null) return;
+                synchronized (st.lock) {
+                    if (st.gen != gen) return;
+                    st.ips = Collections.unmodifiableList(best);
+                    st.updatedAt = System.currentTimeMillis();
+                }
+                LogBus.log("测速完成 " + host + " → " + best.size() + "/" + raw.size()
+                        + " 个可用（首选 " + best.get(0) + "）");
+            } catch (Exception e) {
+                LogBus.log("测速异常 " + host + ": " + e.getMessage());
+            } finally {
+                probing.remove(host);
+            }
+        });
     }
 
     private List<String> probeAll(List<String> ips, final String host) {
@@ -515,7 +558,7 @@ final class IpPool {
                 for (final String d : domains) {
                     fs.add(resolvePool.submit(() -> {
                         try {
-                            resolveNow(d, true);
+                            resolveNow(d, true, true);
                         } catch (Exception e) {
                             LogBus.log("刷新失败 " + d + ": " + e.getMessage());
                         }
