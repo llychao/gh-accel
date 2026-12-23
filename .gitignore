@@ -1,0 +1,9 @@
+# 构建产物
+build/
+
+# 本地签名密钥（build.sh 会在缺失时自动生成）
+ghaccel.keystore
+
+# 编辑器 / 系统文件
+.DS_Store
+*.swp

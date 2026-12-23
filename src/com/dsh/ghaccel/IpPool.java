@@ -1,0 +1,449 @@
+package com.dsh.ghaccel;
+
+import android.content.Context;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+
+/** GitHub 域名 → 优选 IP 池：DoH 解析 + 订阅源 + 手动映射 + TCP 443 测速。 */
+final class IpPool {
+
+    private static final long STATE_TTL_MS = 5 * 60 * 1000L;
+    private static final long SUB_TTL_MS = 6 * 60 * 60 * 1000L;
+
+    static final String[] DEFAULT_SUFFIXES = {
+            "github.com", "githubusercontent.com", "githubassets.com", "github.io",
+            "github.dev", "ghcr.io", "github.blog", "githubcopilot.com"
+    };
+
+    private static final String[] PREFETCH = {
+            "github.com", "api.github.com", "raw.githubusercontent.com", "gist.github.com",
+            "codeload.github.com", "objects.githubusercontent.com", "github.githubassets.com",
+            "avatars.githubusercontent.com", "release-assets.githubusercontent.com",
+            "github.dev", "github.blog", "ghcr.io"
+    };
+
+    /** 内置兜底 IP（只在 DoH 全失败且无订阅/手动映射时使用）。 */
+    private static final String SEED_HOSTS =
+            "20.205.243.166 github.com api.github.com gist.github.com\n" +
+            "20.247.166.64 github.com\n" +
+            "20.6.7.17 github.com\n" +
+            "20.205.243.168 api.github.com\n" +
+            "140.82.112.9 codeload.github.com\n" +
+            "140.82.113.9 codeload.github.com\n" +
+            "185.199.108.133 raw.githubusercontent.com objects.githubusercontent.com release-assets.githubusercontent.com avatars.githubusercontent.com\n" +
+            "185.199.109.133 raw.githubusercontent.com objects.githubusercontent.com release-assets.githubusercontent.com avatars.githubusercontent.com\n" +
+            "185.199.110.133 raw.githubusercontent.com objects.githubusercontent.com release-assets.githubusercontent.com avatars.githubusercontent.com\n" +
+            "185.199.111.133 raw.githubusercontent.com objects.githubusercontent.com release-assets.githubusercontent.com avatars.githubusercontent.com\n" +
+            "185.199.108.154 github.githubassets.com\n" +
+            "185.199.109.154 github.githubassets.com\n" +
+            "185.199.110.154 github.githubassets.com\n" +
+            "185.199.111.154 github.githubassets.com\n";
+
+    private static final ThreadFactory DAEMON = new ThreadFactory() {
+        private final AtomicInteger n = new AtomicInteger(1);
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "ghaccel-" + n.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        }
+    };
+
+    // 必须放在 DAEMON 之后：INSTANCE 构造时会创建线程池
+    static final IpPool INSTANCE = new IpPool();
+
+    private static final class State {
+        final Object lock = new Object();
+        volatile List<String> ips = Collections.emptyList();
+        volatile List<String> raw = Collections.emptyList();
+        volatile long updatedAt = 0;
+    }
+
+    private static final class ProbeResult {
+        final String ip;
+        final long ms;
+        ProbeResult(String ip, long ms) { this.ip = ip; this.ms = ms; }
+    }
+
+    private volatile Context appCtx;
+    private volatile Set<String> suffixes = new HashSet<>(Arrays.asList(DEFAULT_SUFFIXES));
+    private volatile Map<String, List<String>> manual = new HashMap<>();
+    private volatile Map<String, List<String>> subscribed = new HashMap<>();
+    private volatile List<String> subUrls = new ArrayList<>();
+    private final Map<String, List<String>> seeds = new HashMap<>();
+    private final ConcurrentHashMap<String, State> states = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Boolean> resolving = new ConcurrentHashMap<>();
+    private volatile long subUpdatedAt = 0;
+    private volatile boolean configLoaded = false;
+    private volatile String lastConfigKey = null;
+    private final ExecutorService bg = Executors.newFixedThreadPool(4, DAEMON);
+    private final ExecutorService probePool = Executors.newFixedThreadPool(12, DAEMON);
+
+    private IpPool() {
+        parseHosts(SEED_HOSTS, seeds, null);
+    }
+
+    synchronized void reloadConfig(Context c) {
+        if (c == null) return;
+        appCtx = c.getApplicationContext();
+        Set<String> sf = new HashSet<>(Arrays.asList(DEFAULT_SUFFIXES));
+        String extra = Prefs.get(appCtx, Prefs.K_EXTRA, Prefs.DEFAULT_EXTRA);
+        for (String line : extra.split("\\r?\\n")) {
+            line = line.trim().toLowerCase();
+            if (line.startsWith("*.")) line = line.substring(2);
+            if (line.startsWith(".")) line = line.substring(1);
+            if (!line.isEmpty()) sf.add(line);
+        }
+        suffixes = sf;
+        Map<String, List<String>> man = new HashMap<>();
+        parseHosts(Prefs.get(appCtx, Prefs.K_MANUAL, Prefs.DEFAULT_MANUAL), man, null);
+        manual = man;
+        List<String> urls = new ArrayList<>();
+        for (String line : Prefs.get(appCtx, Prefs.K_SUBS, Prefs.DEFAULT_SUBS).split("\\r?\\n")) {
+            line = line.trim();
+            if (line.startsWith("http://") || line.startsWith("https://")) urls.add(line);
+        }
+        String dohText = Prefs.get(appCtx, Prefs.K_DOH, Prefs.DEFAULT_DOH);
+        String key = sf.toString() + "|" + man.keySet() + "|" + urls + "|" + dohText;
+        if (lastConfigKey != null && !key.equals(lastConfigKey)) {
+            // 配置有变化：清空 IP 缓存并强制重新拉取订阅
+            states.clear();
+            subUpdatedAt = 0;
+            LogBus.log("加速配置已变更，IP 缓存已清空");
+        }
+        lastConfigKey = key;
+        subUrls = urls;
+        configLoaded = true;
+    }
+
+    private void ensureConfig() {
+        if (!configLoaded && appCtx == null) return;
+    }
+
+    boolean isTarget(String host) {
+        if (host == null) return false;
+        host = host.toLowerCase();
+        for (String s : suffixes) {
+            if (host.equals(s) || host.endsWith("." + s)) return true;
+        }
+        return false;
+    }
+
+    private static List<String> ancestors(String host) {
+        List<String> out = new ArrayList<>();
+        if (host == null) return out;
+        host = host.toLowerCase();
+        out.add(host);
+        int idx;
+        while ((idx = host.indexOf('.')) > 0) {
+            host = host.substring(idx + 1);
+            out.add(host);
+        }
+        return out;
+    }
+
+    /** 解析 hosts 文本或简单 JSON：{ "domain": ["ip", ...] }。只保留目标域名（filter 传入时）。 */
+    private void parseHosts(String text, Map<String, List<String>> into, Set<String> filter) {
+        if (text == null || text.trim().isEmpty()) return;
+        String t = text.trim();
+        if (t.startsWith("{")) {
+            Pattern p = Pattern.compile("\"([A-Za-z0-9_.-]+)\"\\s*:\\s*\\[([^\\]]*)\\]");
+            Matcher m = p.matcher(t);
+            while (m.find()) {
+                String host = m.group(1).toLowerCase();
+                if (filter != null ? !isTarget(host) : false) continue;
+                Matcher ipm = Pattern.compile("\"([0-9]{1,3}(?:\\.[0-9]{1,3}){3})\"").matcher(m.group(2));
+                while (ipm.find()) addOne(into, host, ipm.group(1));
+            }
+            return;
+        }
+        for (String rawLine : t.split("\\r?\\n")) {
+            int hash = rawLine.indexOf('#');
+            String line = (hash >= 0 ? rawLine.substring(0, hash) : rawLine).trim();
+            if (line.isEmpty()) continue;
+            String[] p = line.split("\\s+");
+            if (p.length < 2) continue;
+            String ip = p[0];
+            if (!isValidIp(ip)) {
+                // 也接受 hosts 反向写法 "domain ip"
+                if (isValidIp(p[1])) {
+                    ip = p[1];
+                    addHost(into, ip, p[0], filter);
+                    for (int i = 2; i < p.length; i++) addHost(into, ip, p[i], filter);
+                }
+                continue;
+            }
+            for (int i = 1; i < p.length; i++) addHost(into, ip, p[i], filter);
+        }
+    }
+
+    private static boolean isValidIp(String s) {
+        if (s == null) return false;
+        if (s.contains(":")) return s.length() > 2 && !s.equals("::"); // IPv6 简单判断
+        String[] parts = s.split("\\.");
+        if (parts.length != 4) return false;
+        for (String x : parts) {
+            try {
+                int v = Integer.parseInt(x);
+                if (v < 0 || v > 255) return false;
+            } catch (Exception e) { return false; }
+        }
+        return !s.startsWith("0.") && !s.startsWith("127.");
+    }
+
+    private void addHost(Map<String, List<String>> into, String ip, String host, Set<String> filter) {
+        host = host.toLowerCase();
+        while (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+        if (host.isEmpty() || host.equals("localhost")) return;
+        if (filter != null && !filter.contains(host)) return;
+        addOne(into, host, ip);
+    }
+
+    private static void addOne(Map<String, List<String>> into, String host, String ip) {
+        List<String> l = into.get(host);
+        if (l == null) {
+            l = new ArrayList<>();
+            into.put(host, l);
+        }
+        if (!l.contains(ip)) l.add(ip);
+    }
+
+    private void addAll(Set<String> dest, Map<String, List<String>> src, String host) {
+        for (String anc : ancestors(host)) {
+            List<String> l = src.get(anc);
+            if (l != null) dest.addAll(l);
+        }
+    }
+
+    /** 刷新订阅源：失败不影响已有数据。 */
+    private void refreshSubscriptions(boolean force) {
+        Context c = appCtx;
+        if (c == null) return;
+        long now = System.currentTimeMillis();
+        if (!force && now - subUpdatedAt < SUB_TTL_MS && subUpdatedAt > 0) return;
+        List<String> urls = subUrls;
+        Map<String, List<String>> next = new HashMap<>();
+        int ok = 0;
+        for (String url : urls) {
+            String text = NetUtils.fetchText(c, url);
+            if (text == null) continue;
+            ok++;
+            parseHosts(text, next, null);
+        }
+        if (ok > 0) {
+            subscribed = next;
+            subUpdatedAt = System.currentTimeMillis();
+            int count = 0;
+            for (List<String> l : next.values()) count += l.size();
+            LogBus.log("订阅更新: " + ok + "/" + urls.size() + " 个源，映射 " + next.size() + " 个域名 / " + count + " 个 IP");
+        } else if (!urls.isEmpty()) {
+            LogBus.log("订阅暂不可达（保留现有缓存）");
+        }
+    }
+
+    List<String> getIps(String host, boolean syncAllowed) {
+        State st = states.get(host);
+        long now = System.currentTimeMillis();
+        if (st != null && !st.ips.isEmpty()) {
+            if (now - st.updatedAt >= STATE_TTL_MS) triggerAsync(host);
+            return st.ips;
+        }
+        if (syncAllowed) return resolveNow(host, false);
+        triggerAsync(host);
+        return Collections.emptyList();
+    }
+
+    void triggerAsync(final String host) {
+        if (host == null || host.isEmpty()) return;
+        if (resolving.putIfAbsent(host, Boolean.TRUE) != null) return;
+        bg.execute(() -> {
+            try {
+                resolveNow(host, true);
+            } catch (Exception e) {
+                LogBus.log("解析异常 " + host + ": " + e.getMessage());
+            } finally {
+                resolving.remove(host);
+            }
+        });
+    }
+
+    List<String> resolveNow(String host, boolean force) {
+        State st = states.get(host);
+        if (st == null) {
+            st = new State();
+            State prev = states.putIfAbsent(host, st);
+            if (prev != null) st = prev;
+        }
+        long now = System.currentTimeMillis();
+        if (!force && now - st.updatedAt < STATE_TTL_MS && !st.ips.isEmpty()) return st.ips;
+        synchronized (st.lock) {
+            now = System.currentTimeMillis();
+            if (!force && now - st.updatedAt < STATE_TTL_MS && !st.ips.isEmpty()) return st.ips;
+            Set<String> cands = new LinkedHashSet<>();
+            addAll(cands, manual, host);
+            addAll(cands, subscribed, host);
+            addAll(cands, seeds, host);
+            Context c = appCtx;
+            if (c != null) {
+                List<String> dohIps = DohClient.resolve(c, host);
+                cands.addAll(dohIps);
+            }
+            List<String> raw = new ArrayList<>(cands);
+            List<String> best = probeAll(raw, host);
+            if (best.isEmpty()) best = raw;
+            st.raw = raw;
+            st.ips = Collections.unmodifiableList(best);
+            st.updatedAt = System.currentTimeMillis();
+            if (!raw.isEmpty()) {
+                LogBus.log("优选 " + host + " → " + best.size() + "/" + raw.size() + " 个 IP 可用"
+                        + (best.isEmpty() ? "（TLS 探测均失败，仍返回候选）" : "（首选 " + best.get(0) + "）"));
+            }
+            return st.ips;
+        }
+    }
+
+    private List<String> probeAll(List<String> ips, final String host) {
+        List<String> list = new ArrayList<>(new LinkedHashSet<>(ips));
+        if (list.isEmpty()) return Collections.emptyList();
+        if (list.size() > 12) list = new ArrayList<>(list.subList(0, 12));
+        List<Future<ProbeResult>> fs = new ArrayList<>();
+        for (final String ip : list) {
+            fs.add(probePool.submit(() -> probe(ip, host)));
+        }
+        List<ProbeResult> ok = new ArrayList<>();
+        long deadline = System.currentTimeMillis() + 2200;
+        for (Future<ProbeResult> f : fs) {
+            long left = deadline - System.currentTimeMillis();
+            try {
+                ProbeResult r = left > 0 ? f.get(left, TimeUnit.MILLISECONDS) : null;
+                if (r != null && r.ms >= 0) ok.add(r);
+                if (left <= 0) f.cancel(true);
+            } catch (Exception e) {
+                f.cancel(true);
+            }
+        }
+        Collections.sort(ok, new Comparator<ProbeResult>() {
+            public int compare(ProbeResult a, ProbeResult b) {
+                return Long.compare(a.ms, b.ms);
+            }
+        });
+        List<String> out = new ArrayList<>();
+        for (ProbeResult r : ok) out.add(r.ip);
+        return out;
+    }
+
+    private ProbeResult probe(String ip, String host) {
+        long t0 = System.nanoTime();
+        Socket s = new Socket();
+        try {
+            VpnDnsService.protectSocket(s);
+            s.connect(new InetSocketAddress(ip, 443), 900);
+            s.setSoTimeout(900);
+            SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
+                    .createSocket(s, host, 443, true);
+            SSLParameters p = ssl.getSSLParameters();
+            p.setEndpointIdentificationAlgorithm("HTTPS");
+            p.setServerNames(Collections.singletonList(new SNIHostName(host)));
+            ssl.setSSLParameters(p);
+            ssl.setSoTimeout(900);
+            ssl.startHandshake();
+            long ms = (System.nanoTime() - t0) / 1000000L;
+            try { ssl.close(); } catch (Exception ignored) {}
+            return new ProbeResult(ip, ms);
+        } catch (Exception e) {
+            return new ProbeResult(ip, -1);
+        } finally {
+            try { s.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /** 供 NetUtils 拉取订阅源：目标域名走优选池，其它域名用 DoH。 */
+    List<String> hostCandidates(Context c, String host) {
+        if (appCtx == null) reloadConfig(c);
+        host = host.toLowerCase();
+        if (isTarget(host)) {
+            List<String> l = getIps(host, true);
+            if (!l.isEmpty()) return l;
+        }
+        Set<String> cands = new LinkedHashSet<>();
+        addAll(cands, manual, host);
+        addAll(cands, subscribed, host);
+        addAll(cands, seeds, host);
+        cands.addAll(DohClient.resolve(c, host));
+        return new ArrayList<>(cands);
+    }
+
+    void bootstrapAsync(Context c) {
+        reloadConfig(c);
+        bg.execute(() -> {
+            try {
+                refreshSubscriptions(false);
+            } catch (Exception e) {
+                LogBus.log("订阅刷新异常: " + e.getMessage());
+            }
+            for (String d : PREFETCH) {
+                try {
+                    resolveNow(d, false);
+                } catch (Exception e) {
+                    LogBus.log("预解析失败 " + d + ": " + e.getMessage());
+                }
+            }
+            LogBus.log("启动预热完成（" + PREFETCH.length + " 个常用域名）");
+        });
+    }
+
+    void refreshAllAsync(Context c) {
+        reloadConfig(c);
+        bg.execute(() -> {
+            LogBus.log("开始强制刷新 IP 池…");
+            try {
+                refreshSubscriptions(true);
+            } catch (Exception e) {
+                LogBus.log("订阅刷新异常: " + e.getMessage());
+            }
+            Set<String> domains = new LinkedHashSet<>(Arrays.asList(PREFETCH));
+            domains.addAll(states.keySet());
+            for (String d : domains) {
+                try {
+                    resolveNow(d, true);
+                } catch (Exception e) {
+                    LogBus.log("刷新失败 " + d + ": " + e.getMessage());
+                }
+            }
+            LogBus.log("IP 池刷新完成，共 " + states.size() + " 个域名");
+        });
+    }
+
+    String stats() {
+        int ok = 0;
+        for (State st : states.values()) if (!st.ips.isEmpty()) ok++;
+        int subIps = 0;
+        for (List<String> l : subscribed.values()) subIps += l.size();
+        return "已缓存域名 " + states.size() + "（可用 " + ok + "）· 订阅映射 IP " + subIps;
+    }
+}
