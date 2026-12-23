@@ -29,8 +29,13 @@ final class NetUtils {
     }
 
     static String fetchText(Context c, String url) {
+        return fetchText(c, url, 8000);
+    }
+
+    static String fetchText(Context c, String url, long timeoutMs) {
         try {
-            Resp r = fetch(c, url, 0);
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            Resp r = fetch(c, url, 0, deadline);
             return r.body;
         } catch (Exception e) {
             LogBus.log("拉取失败 " + url + ": " + e.getMessage());
@@ -38,8 +43,10 @@ final class NetUtils {
         }
     }
 
-    private static Resp fetch(Context c, String url, int depth) throws Exception {
+    private static Resp fetch(Context c, String url, int depth, long deadline) throws Exception {
         if (depth > 4) throw new Exception("重定向过多");
+        long left = deadline - System.currentTimeMillis();
+        if (left <= 0) throw new Exception("拉取超时");
         URL u = new URL(url);
         String host = u.getHost();
         boolean tls = "https".equalsIgnoreCase(u.getProtocol());
@@ -51,11 +58,13 @@ final class NetUtils {
         Exception last = null;
         int tries = Math.min(ips.size(), 3);
         for (int i = 0; i < tries; i++) {
+            long remain = deadline - System.currentTimeMillis();
+            if (remain <= 50) break;
             try {
-                Resp r = request(ips.get(i), host, port, tls, path);
+                Resp r = request(ips.get(i), host, port, tls, path, remain);
                 if (r.status >= 300 && r.status < 400 && r.location != null) {
                     URL next = new URL(u, r.location);
-                    return fetch(c, next.toString(), depth + 1);
+                    return fetch(c, next.toString(), depth + 1, deadline);
                 }
                 if (r.status >= 200 && r.status < 300) return r;
                 throw new Exception("HTTP " + r.status);
@@ -66,12 +75,13 @@ final class NetUtils {
         throw last != null ? last : new Exception("连接失败");
     }
 
-    private static Resp request(String ip, String host, int port, boolean tls, String path) throws Exception {
+    private static Resp request(String ip, String host, int port, boolean tls, String path, long timeoutMs) throws Exception {
+        int timeout = (int) Math.max(200, Math.min(2500, timeoutMs));
         Socket raw = new Socket();
         VpnDnsService.protectSocket(raw);
         try {
-            raw.connect(new InetSocketAddress(ip, port), 3000);
-            raw.setSoTimeout(8000);
+            raw.connect(new InetSocketAddress(ip, port), timeout);
+            raw.setSoTimeout(timeout);
             Socket sock = raw;
             if (tls) {
                 SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
@@ -80,7 +90,7 @@ final class NetUtils {
                 p.setEndpointIdentificationAlgorithm("HTTPS");
                 p.setServerNames(Collections.singletonList(new SNIHostName(host)));
                 ssl.setSSLParameters(p);
-                ssl.setSoTimeout(8000);
+                ssl.setSoTimeout(timeout);
                 ssl.startHandshake();
                 sock = ssl;
             }

@@ -15,12 +15,15 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletionService;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -35,6 +38,11 @@ final class IpPool {
 
     private static final long STATE_TTL_MS = 5 * 60 * 1000L;
     private static final long SUB_TTL_MS = 6 * 60 * 60 * 1000L;
+    private static final long SUB_FETCH_TIMEOUT_MS = 2200;
+    private static final long PROBE_HARD_TIMEOUT_MS = 1400;
+    private static final long PROBE_GRACE_MS = 350;
+    private static final int PROBE_STOP_GOOD = 3;
+    private static final int MAX_PROBES = 16;
 
     static final String[] DEFAULT_SUFFIXES = {
             "github.com", "githubusercontent.com", "githubassets.com", "github.io",
@@ -98,11 +106,15 @@ final class IpPool {
     private final Map<String, List<String>> seeds = new HashMap<>();
     private final ConcurrentHashMap<String, State> states = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Boolean> resolving = new ConcurrentHashMap<>();
+    private final AtomicBoolean refreshing = new AtomicBoolean(false);
+    private final AtomicBoolean subRefreshing = new AtomicBoolean(false);
     private volatile long subUpdatedAt = 0;
     private volatile boolean configLoaded = false;
     private volatile String lastConfigKey = null;
     private final ExecutorService bg = Executors.newFixedThreadPool(4, DAEMON);
-    private final ExecutorService probePool = Executors.newFixedThreadPool(12, DAEMON);
+    private final ExecutorService resolvePool = Executors.newFixedThreadPool(6, DAEMON);
+    private final ExecutorService subFetchPool = Executors.newFixedThreadPool(4, DAEMON);
+    private final ExecutorService probePool = Executors.newFixedThreadPool(32, DAEMON);
 
     private IpPool() {
         parseHosts(SEED_HOSTS, seeds, null);
@@ -240,30 +252,66 @@ final class IpPool {
         }
     }
 
-    /** 刷新订阅源：失败不影响已有数据。 */
+    /** 刷新订阅源：并发拉取，失败不影响已有数据。 */
     private void refreshSubscriptions(boolean force) {
         Context c = appCtx;
         if (c == null) return;
         long now = System.currentTimeMillis();
         if (!force && now - subUpdatedAt < SUB_TTL_MS && subUpdatedAt > 0) return;
-        List<String> urls = subUrls;
-        Map<String, List<String>> next = new HashMap<>();
-        int ok = 0;
-        for (String url : urls) {
-            String text = NetUtils.fetchText(c, url);
-            if (text == null) continue;
-            ok++;
-            parseHosts(text, next, null);
+        if (!subRefreshing.compareAndSet(false, true)) return;
+        try {
+            final List<String> urls = subUrls;
+            if (urls.isEmpty()) return;
+            Map<String, List<String>> next = new HashMap<>();
+            CompletionService<String> cs = new ExecutorCompletionService<>(subFetchPool);
+            for (final String url : urls) {
+                cs.submit(() -> NetUtils.fetchText(c, url, SUB_FETCH_TIMEOUT_MS));
+            }
+            long deadline = System.currentTimeMillis() + SUB_FETCH_TIMEOUT_MS + 300;
+            long firstOkAt = 0;
+            int done = 0;
+            int ok = 0;
+            while (done < urls.size()) {
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 0) break;
+                if (firstOkAt > 0 && System.currentTimeMillis() - firstOkAt > 300) break;
+                Future<String> f;
+                try {
+                    f = cs.poll(left, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                if (f == null) continue;
+                done++;
+                try {
+                    String text = f.get();
+                    if (text == null || text.trim().isEmpty()) continue;
+                    int before = countHosts(next);
+                    parseHosts(text, next, null);
+                    if (countHosts(next) > before) {
+                        ok++;
+                        if (firstOkAt == 0) firstOkAt = System.currentTimeMillis();
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (ok > 0) {
+                subscribed = next;
+                subUpdatedAt = System.currentTimeMillis();
+                LogBus.log("订阅更新: " + ok + "/" + urls.size() + " 个源，映射 "
+                        + next.size() + " 个域名 / " + countHosts(next) + " 个 IP");
+            } else if (!urls.isEmpty()) {
+                LogBus.log("订阅暂不可达（保留现有缓存）");
+            }
+        } finally {
+            subRefreshing.set(false);
         }
-        if (ok > 0) {
-            subscribed = next;
-            subUpdatedAt = System.currentTimeMillis();
-            int count = 0;
-            for (List<String> l : next.values()) count += l.size();
-            LogBus.log("订阅更新: " + ok + "/" + urls.size() + " 个源，映射 " + next.size() + " 个域名 / " + count + " 个 IP");
-        } else if (!urls.isEmpty()) {
-            LogBus.log("订阅暂不可达（保留现有缓存）");
-        }
+    }
+
+    private static int countHosts(Map<String, List<String>> m) {
+        int count = 0;
+        for (List<String> l : m.values()) count += l.size();
+        return count;
     }
 
     List<String> getIps(String host, boolean syncAllowed) {
@@ -293,6 +341,7 @@ final class IpPool {
     }
 
     List<String> resolveNow(String host, boolean force) {
+        long startedAt = System.currentTimeMillis();
         State st = states.get(host);
         if (st == null) {
             st = new State();
@@ -307,12 +356,14 @@ final class IpPool {
             Set<String> cands = new LinkedHashSet<>();
             addAll(cands, manual, host);
             addAll(cands, subscribed, host);
-            addAll(cands, seeds, host);
             Context c = appCtx;
             if (c != null) {
                 List<String> dohIps = DohClient.resolve(c, host);
                 cands.addAll(dohIps);
             }
+            // 订阅可能刚在后台刷新完成，再合并一次
+            addAll(cands, subscribed, host);
+            addAll(cands, seeds, host);
             List<String> raw = new ArrayList<>(cands);
             List<String> best = probeAll(raw, host);
             if (best.isEmpty()) best = raw;
@@ -321,7 +372,8 @@ final class IpPool {
             st.updatedAt = System.currentTimeMillis();
             if (!raw.isEmpty()) {
                 LogBus.log("优选 " + host + " → " + best.size() + "/" + raw.size() + " 个 IP 可用"
-                        + (best.isEmpty() ? "（TLS 探测均失败，仍返回候选）" : "（首选 " + best.get(0) + "）"));
+                        + (best.isEmpty() ? "（TLS 探测均失败，仍返回候选）" : "（首选 " + best.get(0) + "）")
+                        + " 耗时 " + (System.currentTimeMillis() - startedAt) + "ms");
             }
             return st.ips;
         }
@@ -330,23 +382,35 @@ final class IpPool {
     private List<String> probeAll(List<String> ips, final String host) {
         List<String> list = new ArrayList<>(new LinkedHashSet<>(ips));
         if (list.isEmpty()) return Collections.emptyList();
-        if (list.size() > 12) list = new ArrayList<>(list.subList(0, 12));
+        if (list.size() > MAX_PROBES) list = new ArrayList<>(list.subList(0, MAX_PROBES));
         List<Future<ProbeResult>> fs = new ArrayList<>();
+        CompletionService<ProbeResult> cs = new ExecutorCompletionService<>(probePool);
         for (final String ip : list) {
-            fs.add(probePool.submit(() -> probe(ip, host)));
+            fs.add(cs.submit(() -> probe(ip, host)));
         }
         List<ProbeResult> ok = new ArrayList<>();
-        long deadline = System.currentTimeMillis() + 2200;
-        for (Future<ProbeResult> f : fs) {
-            long left = deadline - System.currentTimeMillis();
+        long deadline = System.currentTimeMillis() + PROBE_HARD_TIMEOUT_MS;
+        long firstOkAt = 0;
+        int done = 0;
+        while (done < fs.size()) {
+            long now = System.currentTimeMillis();
+            long left = deadline - now;
+            if (left <= 0) break;
+            if (firstOkAt > 0 && (now - firstOkAt >= PROBE_GRACE_MS || ok.size() >= PROBE_STOP_GOOD)) break;
             try {
-                ProbeResult r = left > 0 ? f.get(left, TimeUnit.MILLISECONDS) : null;
-                if (r != null && r.ms >= 0) ok.add(r);
-                if (left <= 0) f.cancel(true);
+                Future<ProbeResult> f = cs.poll(left, TimeUnit.MILLISECONDS);
+                if (f == null) continue;
+                done++;
+                ProbeResult r = f.get();
+                if (r != null && r.ms >= 0) {
+                    ok.add(r);
+                    if (firstOkAt == 0) firstOkAt = System.currentTimeMillis();
+                }
             } catch (Exception e) {
-                f.cancel(true);
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             }
         }
+        for (Future<ProbeResult> f : fs) f.cancel(true);
         Collections.sort(ok, new Comparator<ProbeResult>() {
             public int compare(ProbeResult a, ProbeResult b) {
                 return Long.compare(a.ms, b.ms);
@@ -401,41 +465,69 @@ final class IpPool {
     void bootstrapAsync(Context c) {
         reloadConfig(c);
         bg.execute(() -> {
-            try {
-                refreshSubscriptions(false);
-            } catch (Exception e) {
-                LogBus.log("订阅刷新异常: " + e.getMessage());
-            }
-            for (String d : PREFETCH) {
+            long t0 = System.currentTimeMillis();
+            bg.submit(() -> {
                 try {
-                    resolveNow(d, false);
+                    refreshSubscriptions(false);
                 } catch (Exception e) {
-                    LogBus.log("预解析失败 " + d + ": " + e.getMessage());
+                    LogBus.log("订阅刷新异常: " + e.getMessage());
                 }
+            });
+            List<Future<?>> fs = new ArrayList<>();
+            for (final String d : PREFETCH) {
+                fs.add(resolvePool.submit(() -> {
+                    try {
+                        resolveNow(d, false);
+                    } catch (Exception e) {
+                        LogBus.log("预解析失败 " + d + ": " + e.getMessage());
+                    }
+                }));
             }
-            LogBus.log("启动预热完成（" + PREFETCH.length + " 个常用域名）");
+            for (Future<?> f : fs) {
+                try { f.get(); } catch (Exception ignored) {}
+            }
+            LogBus.log("启动预热完成（" + PREFETCH.length + " 个常用域名，耗时 "
+                    + (System.currentTimeMillis() - t0) + "ms）");
         });
     }
 
     void refreshAllAsync(Context c) {
         reloadConfig(c);
+        if (!refreshing.compareAndSet(false, true)) {
+            LogBus.log("IP 池正在刷新中，请稍候…");
+            return;
+        }
         bg.execute(() -> {
-            LogBus.log("开始强制刷新 IP 池…");
             try {
-                refreshSubscriptions(true);
-            } catch (Exception e) {
-                LogBus.log("订阅刷新异常: " + e.getMessage());
-            }
-            Set<String> domains = new LinkedHashSet<>(Arrays.asList(PREFETCH));
-            domains.addAll(states.keySet());
-            for (String d : domains) {
-                try {
-                    resolveNow(d, true);
-                } catch (Exception e) {
-                    LogBus.log("刷新失败 " + d + ": " + e.getMessage());
+                long t0 = System.currentTimeMillis();
+                LogBus.log("开始强制刷新 IP 池…");
+                bg.submit(() -> {
+                    try {
+                        refreshSubscriptions(true);
+                    } catch (Exception e) {
+                        LogBus.log("订阅刷新异常: " + e.getMessage());
+                    }
+                });
+                Set<String> domains = new LinkedHashSet<>(Arrays.asList(PREFETCH));
+                domains.addAll(states.keySet());
+                List<Future<?>> fs = new ArrayList<>();
+                for (final String d : domains) {
+                    fs.add(resolvePool.submit(() -> {
+                        try {
+                            resolveNow(d, true);
+                        } catch (Exception e) {
+                            LogBus.log("刷新失败 " + d + ": " + e.getMessage());
+                        }
+                    }));
                 }
+                for (Future<?> f : fs) {
+                    try { f.get(); } catch (Exception ignored) {}
+                }
+                LogBus.log("IP 池刷新完成，共 " + states.size() + " 个域名，耗时 "
+                        + (System.currentTimeMillis() - t0) + "ms");
+            } finally {
+                refreshing.set(false);
             }
-            LogBus.log("IP 池刷新完成，共 " + states.size() + " 个域名");
         });
     }
 
