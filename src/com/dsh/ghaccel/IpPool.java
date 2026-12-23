@@ -3,6 +3,7 @@ package com.dsh.ghaccel;
 import android.content.Context;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.ArrayList;
@@ -38,7 +39,7 @@ final class IpPool {
 
     private static final long STATE_TTL_MS = 5 * 60 * 1000L;
     private static final long SUB_TTL_MS = 6 * 60 * 60 * 1000L;
-    private static final long SUB_FETCH_TIMEOUT_MS = 2200;
+    private static final long SUB_FETCH_TIMEOUT_MS = 6000;
     private static final long PROBE_HARD_TIMEOUT_MS = 1200;
     private static final long PROBE_GRACE_MS = 200;
     private static final int PROBE_STOP_GOOD = 2;
@@ -460,6 +461,18 @@ final class IpPool {
         addAll(cands, subscribed, host);
         addAll(cands, seeds, host);
         cands.addAll(DohClient.resolve(c, host));
+        if (cands.isEmpty()) {
+            // DoH 不可达时退回系统 DNS（本应用不在 VPN 内，走原网络 DNS）
+            try {
+                for (InetAddress a : InetAddress.getAllByName(host)) {
+                    String ip = a.getHostAddress();
+                    if (isValidIp(ip)) cands.add(ip);
+                }
+            } catch (Exception ignored) {}
+            if (!cands.isEmpty()) {
+                LogBus.log("DoH 解析 " + host + " 为空，改用系统 DNS");
+            }
+        }
         return new ArrayList<>(cands);
     }
 

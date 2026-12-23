@@ -76,7 +76,7 @@ final class NetUtils {
     }
 
     private static Resp request(String ip, String host, int port, boolean tls, String path, long timeoutMs) throws Exception {
-        int timeout = (int) Math.max(200, Math.min(2500, timeoutMs));
+        int timeout = (int) Math.max(200, Math.min(4000, timeoutMs));
         Socket raw = new Socket();
         VpnDnsService.protectSocket(raw);
         try {

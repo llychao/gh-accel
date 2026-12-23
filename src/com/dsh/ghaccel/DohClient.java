@@ -106,7 +106,7 @@ final class DohClient {
                 }
             });
         }
-        long deadline = System.currentTimeMillis() + 1200;
+        long deadline = System.currentTimeMillis() + 2600;
         long firstAt = 0;
         int done = 0;
         while (done < servers.size()) {
@@ -116,7 +116,7 @@ final class DohClient {
             if (!ips.isEmpty() && firstAt > 0 && now - firstAt > 200) break;
             Future<List<String>> f;
             try {
-                f = cs.poll(Math.min(500, deadline - now), TimeUnit.MILLISECONDS);
+                f = cs.poll(Math.min(800, deadline - now), TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 break;
             }
@@ -147,7 +147,7 @@ final class DohClient {
         Socket raw = new Socket();
         VpnDnsService.protectSocket(raw);
         try {
-            raw.connect(new InetSocketAddress(s.ip, 443), 600);
+            raw.connect(new InetSocketAddress(s.ip, 443), 1500);
             SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
                     .createSocket(raw, s.host, 443, true);
             try {
@@ -155,7 +155,7 @@ final class DohClient {
                 p.setEndpointIdentificationAlgorithm("HTTPS");
                 p.setServerNames(Collections.singletonList(new SNIHostName(s.host)));
                 ssl.setSSLParameters(p);
-                ssl.setSoTimeout(900);
+                ssl.setSoTimeout(2000);
                 ssl.startHandshake();
                 OutputStream os = ssl.getOutputStream();
                 String head = "POST " + s.path + " HTTP/1.1\r\n" +
