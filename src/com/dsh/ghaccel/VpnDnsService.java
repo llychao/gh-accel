@@ -321,7 +321,7 @@ public class VpnDnsService extends VpnService {
             out.write(0xc0); out.write(0x0c); // 指向问题区名字
             out.write(0x00); out.write(0x01); // A
             out.write(0x00); out.write(0x01); // IN
-            out.write(0x00); out.write(0x00); out.write(0x00); out.write(60); // TTL 60
+            out.write(0x00); out.write(0x00); out.write(0x00); out.write(30); // TTL 30
             out.write(0x00); out.write(0x04);
             out.write(ip, 0, 4);
         }

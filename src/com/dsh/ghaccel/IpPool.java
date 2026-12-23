@@ -39,9 +39,9 @@ final class IpPool {
     private static final long STATE_TTL_MS = 5 * 60 * 1000L;
     private static final long SUB_TTL_MS = 6 * 60 * 60 * 1000L;
     private static final long SUB_FETCH_TIMEOUT_MS = 2200;
-    private static final long PROBE_HARD_TIMEOUT_MS = 1400;
-    private static final long PROBE_GRACE_MS = 350;
-    private static final int PROBE_STOP_GOOD = 3;
+    private static final long PROBE_HARD_TIMEOUT_MS = 1200;
+    private static final long PROBE_GRACE_MS = 200;
+    private static final int PROBE_STOP_GOOD = 2;
     private static final int MAX_PROBES = 16;
 
     static final String[] DEFAULT_SUFFIXES = {
@@ -53,7 +53,9 @@ final class IpPool {
             "github.com", "api.github.com", "raw.githubusercontent.com", "gist.github.com",
             "codeload.github.com", "objects.githubusercontent.com", "github.githubassets.com",
             "avatars.githubusercontent.com", "release-assets.githubusercontent.com",
-            "github.dev", "github.blog", "ghcr.io"
+            "github.dev", "github.blog", "ghcr.io",
+            "camo.githubusercontent.com", "user-images.githubusercontent.com",
+            "private-user-images.githubusercontent.com", "collector.github.com"
     };
 
     /** 内置兜底 IP（只在 DoH 全失败且无订阅/手动映射时使用）。 */
@@ -112,9 +114,9 @@ final class IpPool {
     private volatile boolean configLoaded = false;
     private volatile String lastConfigKey = null;
     private final ExecutorService bg = Executors.newFixedThreadPool(4, DAEMON);
-    private final ExecutorService resolvePool = Executors.newFixedThreadPool(6, DAEMON);
+    private final ExecutorService resolvePool = Executors.newFixedThreadPool(12, DAEMON);
     private final ExecutorService subFetchPool = Executors.newFixedThreadPool(4, DAEMON);
-    private final ExecutorService probePool = Executors.newFixedThreadPool(32, DAEMON);
+    private final ExecutorService probePool = Executors.newFixedThreadPool(64, DAEMON);
 
     private IpPool() {
         parseHosts(SEED_HOSTS, seeds, null);
@@ -355,13 +357,12 @@ final class IpPool {
             if (!force && now - st.updatedAt < STATE_TTL_MS && !st.ips.isEmpty()) return st.ips;
             Set<String> cands = new LinkedHashSet<>();
             addAll(cands, manual, host);
-            addAll(cands, subscribed, host);
             Context c = appCtx;
             if (c != null) {
                 List<String> dohIps = DohClient.resolve(c, host);
                 cands.addAll(dohIps);
             }
-            // 订阅可能刚在后台刷新完成，再合并一次
+            // 订阅可能刚在后台刷新完成，合并一次
             addAll(cands, subscribed, host);
             addAll(cands, seeds, host);
             List<String> raw = new ArrayList<>(cands);
@@ -426,15 +427,15 @@ final class IpPool {
         Socket s = new Socket();
         try {
             VpnDnsService.protectSocket(s);
-            s.connect(new InetSocketAddress(ip, 443), 900);
-            s.setSoTimeout(900);
+            s.connect(new InetSocketAddress(ip, 443), 700);
+            s.setSoTimeout(700);
             SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
                     .createSocket(s, host, 443, true);
             SSLParameters p = ssl.getSSLParameters();
             p.setEndpointIdentificationAlgorithm("HTTPS");
             p.setServerNames(Collections.singletonList(new SNIHostName(host)));
             ssl.setSSLParameters(p);
-            ssl.setSoTimeout(900);
+            ssl.setSoTimeout(700);
             ssl.startHandshake();
             long ms = (System.nanoTime() - t0) / 1000000L;
             try { ssl.close(); } catch (Exception ignored) {}

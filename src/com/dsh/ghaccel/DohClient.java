@@ -106,14 +106,14 @@ final class DohClient {
                 }
             });
         }
-        long deadline = System.currentTimeMillis() + 1600;
+        long deadline = System.currentTimeMillis() + 1200;
         long firstAt = 0;
         int done = 0;
         while (done < servers.size()) {
             long now = System.currentTimeMillis();
             if (now >= deadline) break;
-            // 拿到第一个有效结果后最多再等 250ms，避免被不可达的 DoH 拖慢
-            if (!ips.isEmpty() && firstAt > 0 && now - firstAt > 250) break;
+            // 拿到第一个有效结果后最多再等 200ms，避免被不可达的 DoH 拖慢
+            if (!ips.isEmpty() && firstAt > 0 && now - firstAt > 200) break;
             Future<List<String>> f;
             try {
                 f = cs.poll(Math.min(500, deadline - now), TimeUnit.MILLISECONDS);
@@ -147,7 +147,7 @@ final class DohClient {
         Socket raw = new Socket();
         VpnDnsService.protectSocket(raw);
         try {
-            raw.connect(new InetSocketAddress(s.ip, 443), 800);
+            raw.connect(new InetSocketAddress(s.ip, 443), 600);
             SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
                     .createSocket(raw, s.host, 443, true);
             try {
@@ -155,7 +155,7 @@ final class DohClient {
                 p.setEndpointIdentificationAlgorithm("HTTPS");
                 p.setServerNames(Collections.singletonList(new SNIHostName(s.host)));
                 ssl.setSSLParameters(p);
-                ssl.setSoTimeout(1200);
+                ssl.setSoTimeout(900);
                 ssl.startHandshake();
                 OutputStream os = ssl.getOutputStream();
                 String head = "POST " + s.path + " HTTP/1.1\r\n" +
