@@ -6,6 +6,8 @@ SDK=${ANDROID_SDK:-/root/android-sdk}
 JAR=$SDK/p33/android-13/android.jar
 D8JAR=$SDK/bt/android-14/lib/d8.jar
 OUT=build
+VERSION=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' AndroidManifest.xml | head -1)
+APK_NAME="GitHubAccel-v${VERSION}.apk"
 rm -rf "$OUT" && mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
 
 # 先生成 R.java，再编译（源码里用到了 R.drawable / R.string）
@@ -31,6 +33,6 @@ if [ ! -f "$KS" ]; then
 fi
 apksigner sign --ks "$KS" --ks-key-alias ghaccel --ks-pass pass:ghaccel123 \
     --key-pass pass:ghaccel123 --v1-signing-enabled true --v2-signing-enabled true \
-    --out "$OUT/GitHubAccel-1.0.apk" "$OUT/app-aligned.apk"
-apksigner verify --verbose "$OUT/GitHubAccel-1.0.apk" | head -6
-ls -lh "$OUT/GitHubAccel-1.0.apk"
+    --out "$OUT/$APK_NAME" "$OUT/app-aligned.apk"
+apksigner verify --verbose "$OUT/$APK_NAME" | head -6
+ls -lh "$OUT/$APK_NAME"

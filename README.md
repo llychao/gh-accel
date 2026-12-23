@@ -13,7 +13,7 @@
 - 只拦截 DNS：本地 VPN 仅添加 `10.111.0.2/32` 路由和 DNS 服务器，其他 IP 流量直连。
 - 多源解析：DoH（阿里 DNS / DNSPod / 360 DNS）+ GitHub520 hosts 订阅（含镜像）+ 手动 `IP 域名` 映射。
 - 动态择优：对候选 IP 做 TCP + TLS（SNI / 证书校验）测速，按延迟排序返回最快 IP。
-- 自动刷新：DNS TTL 60 秒，IP 池缓存 5 分钟；可在界面点击「刷新 IP 池」强制重测。
+- 自动刷新：DNS TTL 30 秒，IP 池缓存 5 分钟；可在界面点击「刷新 IP 池」强制重测。
 - 上游容错：非 GitHub 域名原样转发到上游 DNS（`223.5.5.5` / `119.29.29.29`）。
 - IPv4 优先：对 GitHub 域名的 `AAAA` / `HTTPS` / `SVCB` 查询返回空，避免 IPv6 超时。
 - 轻量无依赖：纯 Java + Android SDK，没有 Gradle，也没有第三方库。
@@ -21,7 +21,7 @@
 
 ## 使用方法
 
-1. 构建并安装 `build/GitHubAccel-1.0.apk`（包名 `com.dsh.ghaccel`，Android 7.0+）。
+1. 构建并安装 `build/GitHubAccel-v1.0.1.apk`（包名 `com.dsh.ghaccel`，Android 7.0+）。
 2. 打开应用，点击「启动加速」，允许 VPN 授权（建议同时允许通知权限）。
 3. 状态显示「运行中」后即可访问 GitHub。
 4. 访问变慢或 IP 失效时，点击「刷新 IP 池」，重新解析、测速并自动切换。
@@ -45,7 +45,7 @@ cd gh-accel
 - `$ANDROID_SDK/p33/android-13/android.jar`
 - `$ANDROID_SDK/bt/android-14/lib/d8.jar`
 
-产物：`build/GitHubAccel-1.0.apk`。首次构建且仓库中没有 `ghaccel.keystore` 时，脚本会自动生成签名密钥。
+产物：`build/GitHubAccel-v1.0.1.apk`。首次构建且仓库中没有 `ghaccel.keystore` 时，脚本会自动生成签名密钥。
 
 
 ## 项目结构
