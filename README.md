@@ -21,7 +21,7 @@
 
 ## 使用方法
 
-1. 构建并安装 `build/GitHubAccel-v1.0.1.apk`（包名 `com.dsh.ghaccel`，Android 7.0+）。
+1. 构建并安装 `build/GitHubAccel-v<versionName>.apk`（包名 `com.dsh.ghaccel`，Android 7.0+）。
 2. 打开应用，点击「启动加速」，允许 VPN 授权（建议同时允许通知权限）。
 3. 状态显示「运行中」后即可访问 GitHub。
 4. 访问变慢或 IP 失效时，点击「刷新 IP 池」，重新解析、测速并自动切换。
@@ -45,7 +45,7 @@ cd gh-accel
 - `$ANDROID_SDK/p33/android-13/android.jar`
 - `$ANDROID_SDK/bt/android-14/lib/d8.jar`
 
-产物：`build/GitHubAccel-v1.0.1.apk`。首次构建且仓库中没有 `ghaccel.keystore` 时，脚本会自动生成签名密钥。
+产物：`build/GitHubAccel-v<versionName>.apk`。首次构建且仓库中没有 `ghaccel.keystore` 时，脚本会自动生成签名密钥。
 
 
 ## 项目结构

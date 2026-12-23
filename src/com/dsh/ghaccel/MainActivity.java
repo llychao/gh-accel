@@ -5,8 +5,10 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
@@ -62,6 +64,10 @@ public class MainActivity extends Activity {
     }
 
     private View buildUi() {
+        String version = "";
+        try {
+            version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {}
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setBackgroundColor(Color.rgb(245, 247, 250));
@@ -72,7 +78,7 @@ public class MainActivity extends Activity {
         root.setPadding(pad, dp(22), pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("GitHub 加速");
+        title.setText("GitHub 加速 v" + version);
         title.setTextSize(25);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.rgb(31, 111, 235));
@@ -177,6 +183,56 @@ public class MainActivity extends Activity {
         logView.setTextIsSelectable(true);
         root.addView(logView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout aboutBox = new LinearLayout(this);
+        aboutBox.setOrientation(LinearLayout.VERTICAL);
+        aboutBox.setPadding(dp(14), dp(12), dp(14), dp(12));
+        aboutBox.setBackground(round(Color.WHITE, 14));
+        TextView aboutTitle = new TextView(this);
+        aboutTitle.setText("关于 GitHub 加速（Android）");
+        aboutTitle.setTextSize(12.5f);
+        aboutTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        aboutTitle.setTextColor(Color.rgb(31, 50, 80));
+        aboutBox.addView(aboutTitle);
+        TextView aboutInfo = new TextView(this);
+        aboutInfo.setText("版本 v" + version + " · 包名 " + getPackageName());
+        aboutInfo.setTextSize(11.5f);
+        aboutInfo.setTextColor(Color.rgb(100, 110, 125));
+        aboutInfo.setLineSpacing(dp(4), 1.0f);
+        aboutInfo.setPadding(0, dp(5), 0, dp(2));
+        aboutBox.addView(aboutInfo);
+        LinearLayout devRow = new LinearLayout(this);
+        devRow.setOrientation(LinearLayout.HORIZONTAL);
+        devRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView devLabel = new TextView(this);
+        devLabel.setText("开发者 GitHub：");
+        devLabel.setTextSize(11.5f);
+        devLabel.setTextColor(Color.rgb(100, 110, 125));
+        devRow.addView(devLabel);
+        TextView aboutLink = new TextView(this);
+        aboutLink.setText("@llychao/gh-accel");
+        aboutLink.setTextSize(11.5f);
+        aboutLink.setTextColor(Color.rgb(31, 111, 235));
+        aboutLink.setPaintFlags(aboutLink.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
+        aboutLink.setPadding(dp(1), dp(3), dp(3), dp(3));
+        aboutLink.setClickable(true);
+        aboutLink.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW,
+                            Uri.parse("https://github.com/llychao/gh-accel")));
+                } catch (Exception e) {
+                    LogBus.log("无法打开浏览器");
+                }
+            }
+        });
+        devRow.addView(aboutLink);
+        aboutBox.addView(devRow);
+        LinearLayout.LayoutParams aboutLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        aboutLp.topMargin = dp(16);
+        aboutLp.bottomMargin = dp(6);
+        root.addView(aboutBox, aboutLp);
 
         scroll.addView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
