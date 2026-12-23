@@ -303,9 +303,14 @@ public class VpnDnsService extends VpnService {
     }
 
     private static byte[] buildAddressResponse(byte[] q, int qEnd, List<String> ips) {
-        int an = Math.min(4, ips.size());
+        java.util.ArrayList<byte[]> addrs = new java.util.ArrayList<>();
+        for (String s : ips) {
+            if (addrs.size() >= 4) break;
+            byte[] ip = ipBytes(s);
+            if (ip != null) addrs.add(ip);
+        }
+        int an = addrs.size();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write(q, 0, 12);
         byte[] hdr = new byte[12];
         System.arraycopy(q, 0, hdr, 0, 12);
         put16(hdr, 2, respFlags(q));
@@ -315,9 +320,7 @@ public class VpnDnsService extends VpnService {
         put16(hdr, 10, 0);
         try { out.write(hdr); } catch (IOException ignored) {}
         out.write(q, 12, qEnd - 12);
-        for (int i = 0; i < an; i++) {
-            byte[] ip = ipBytes(ips.get(i));
-            if (ip == null) continue;
+        for (byte[] ip : addrs) {
             out.write(0xc0); out.write(0x0c); // 指向问题区名字
             out.write(0x00); out.write(0x01); // A
             out.write(0x00); out.write(0x01); // IN
