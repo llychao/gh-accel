@@ -4,6 +4,10 @@
 
 > 思路参考 [GitHub520](https://github.com/521xueweihan/GitHub520) 和 [FastGithub](https://github.com/dotnetcore/FastGithub)。
 
+## 下载 
+
+[去下载](https://github.com/llychao/gh-accel/releases)  `☞安装包大小不到100k`
+
 ## 功能
 
 - 只拦截 DNS：本地 VPN 仅添加 `10.111.0.2/32` 路由和 DNS 服务器，其他 IP 流量直连。
@@ -43,9 +47,6 @@ cd gh-accel
 
 产物：`build/GitHubAccel-1.0.apk`。首次构建且仓库中没有 `ghaccel.keystore` 时，脚本会自动生成签名密钥。
 
-## 下载 
-
-[去下载](https://github.com/llychao/gh-accel/releases)  `☞安装包大小不到100k`
 
 ## 项目结构
 
